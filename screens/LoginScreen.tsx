@@ -16,6 +16,8 @@ import {
 import { NativeStackScreenProps } from '@react-navigation/native-stack';
 import { Ionicons } from '@expo/vector-icons';
 import { LinearGradient } from 'expo-linear-gradient';
+import { signInWithEmailAndPassword } from "firebase/auth";
+import { auth } from "../config/firebaseConfig"; // ajusta el path si está en otra carpeta
 
 // Tipo para la navegación (ajusta según tu RootStackParamList)
 type RootStackParamList = {
@@ -44,58 +46,67 @@ export default function LoginScreen({ navigation }: Props) {
     return emailRegex.test(email);
   };
 
-  const handleLogin = async () => {
-    // Validaciones
-    if (!email.trim()) {
-      Alert.alert('Error', 'Por favor ingrese su correo electrónico');
-      return;
+   const handleLogin = async () => {
+  if (!email.trim()) {
+    Alert.alert("Error", "Por favor ingrese su correo electrónico");
+    return;
+  }
+
+  if (!validateEmail(email)) {
+    Alert.alert("Error", "Por favor ingrese un correo electrónico válido");
+    return;
+  }
+
+  if (!password.trim()) {
+    Alert.alert("Error", "Por favor ingrese su contraseña");
+    return;
+  }
+
+  if (password.length < 6) {
+    Alert.alert("Error", "La contraseña debe tener al menos 6 caracteres");
+    return;
+  }
+
+  setIsLoading(true);
+
+  try {
+    const userCredential = await signInWithEmailAndPassword(auth, email, password);
+    const user = userCredential.user;
+
+    console.log("Usuario autenticado:", user.email);
+
+    // Animación de botón
+    Animated.sequence([
+      Animated.timing(buttonScale, {
+        toValue: 0.95,
+        duration: 100,
+        useNativeDriver: true,
+      }),
+      Animated.timing(buttonScale, {
+        toValue: 1,
+        duration: 100,
+        useNativeDriver: true,
+      }),
+    ]).start();
+
+    navigation.navigate("Main");
+  } catch (error: any) {
+    console.error(error);
+    let message = "Error al iniciar sesión. Verifique sus credenciales.";
+
+    if (error.code === "auth/user-not-found") {
+      message = "Usuario no encontrado";
+    } else if (error.code === "auth/wrong-password") {
+      message = "Contraseña incorrecta";
+    } else if (error.code === "auth/invalid-email") {
+      message = "Correo electrónico inválido";
     }
 
-    if (!validateEmail(email)) {
-      Alert.alert('Error', 'Por favor ingrese un correo electrónico válido');
-      return;
-    }
-
-    if (!password.trim()) {
-      Alert.alert('Error', 'Por favor ingrese su contraseña');
-      return;
-    }
-
-    if (password.length < 6) {
-      Alert.alert('Error', 'La contraseña debe tener al menos 6 caracteres');
-      return;
-    }
-
-    setIsLoading(true);
-
-    try {
-      // Simular llamada a API
-      await new Promise(resolve => setTimeout(resolve, 2000));
-      
-      // Aquí iría tu lógica de autenticación real
-      // const response = await authService.login(email, password);
-      
-      // Animación de éxito
-      Animated.sequence([
-        Animated.timing(buttonScale, {
-          toValue: 0.95,
-          duration: 100,
-          useNativeDriver: true,
-        }),
-        Animated.timing(buttonScale, {
-          toValue: 1,
-          duration: 100,
-          useNativeDriver: true,
-        }),
-      ]).start();
-
-      navigation.navigate('Main');
-    } catch (error) {
-      Alert.alert('Error', 'Credenciales incorrectas. Intente nuevamente.');
-    } finally {
-      setIsLoading(false);
-    }
-  };
+    Alert.alert("Error", message);
+  } finally {
+    setIsLoading(false);
+  }
+};
 
   const handleForgotPassword = () => {
     Alert.alert(

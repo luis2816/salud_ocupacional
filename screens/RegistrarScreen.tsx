@@ -8,93 +8,273 @@ import {
   StyleSheet,
   Alert,
   StatusBar,
+  ActivityIndicator,
 } from "react-native";
 import * as Print from "expo-print";
 import * as Sharing from "expo-sharing";
 import { Ionicons } from "@expo/vector-icons";
+import {
+  collection,
+  query,
+  where,
+  getDocs,
+  doc,
+  getDoc,
+  addDoc,
+  Timestamp,
+} from "firebase/firestore";
+import { db } from "../config/firebaseConfig";
 
 type Estado = "Bien" | "Medio" | "Malo";
 
-interface Participante {
+interface Usuario {
+  uid: string;
+  displayName: string;
+  email: string;
+  phoneNumber: string;
+  ubicacion: string;
+  areaId: string;
+  cargoId: string;
   identificacion: string;
-  nombre: string;
-  area: string;
-  cargo: string;
-  elementos: Elemento[];
+  area?: Area;
+  cargo?: Cargo;
 }
 
-interface Elemento {
+interface Area {
+  id: string;
+  nombre: string;
+}
+
+interface Cargo {
+  id: string;
+  nombre: string;
+  descripcion: string;
+  eppObligatorios: string[];
+}
+
+interface Epp {
+  id: string;
+  nombre: string;
+  descripcion: string;
+}
+
+interface ElementoVerificacion {
+  eppId: string;
   nombre: string;
   estado: Estado;
   observacion?: string;
 }
 
-const PARTICIPANTES: Participante[] = [
-  {
-    identificacion: "123",
-    nombre: "Juan Pérez",
-    area: "Mantenimiento",
-    cargo: "Técnico",
-    elementos: [
-      { nombre: "Casco", estado: "Bien" },
-      { nombre: "Guantes", estado: "Bien" },
-      { nombre: "Botas", estado: "Bien" },
-      { nombre: "Chaleco Reflectivo", estado: "Bien" },
-      { nombre: "Gafas de Seguridad", estado: "Bien" },
-    ],
-  },
-  {
-    identificacion: "456",
-    nombre: "Ana Torres",
-    area: "Seguridad",
-    cargo: "Supervisor",
-    elementos: [
-      { nombre: "Chaleco", estado: "Bien" },
-      { nombre: "Linterna", estado: "Bien" },
-      { nombre: "Radio", estado: "Bien" },
-      { nombre: "Silbato", estado: "Bien" },
-    ],
-  },
-];
+interface RegistroControl {
+  usuarioId: string;
+  nombreUsuario: string;
+  identificacion: string;
+  area: string;
+  cargo: string;
+  elementos: ElementoVerificacion[];
+  fechaVerificacion: Timestamp;
+  supervisorId?: string;
+  observacionesGenerales?: string;
+}
 
 export default function VerificacionElementos() {
   const [busqueda, setBusqueda] = useState("");
-  const [participante, setParticipante] = useState<Participante | null>(null);
+  const [usuario, setUsuario] = useState<Usuario | null>(null);
+  const [eppsRequeridos, setEppsRequeridos] = useState<Epp[]>([]);
   const [estadoElementos, setEstadoElementos] = useState<Record<string, Estado>>({});
   const [observaciones, setObservaciones] = useState<Record<string, string>>({});
-  const [cargando, setCargando] = useState(false);
+  const [observacionesGenerales, setObservacionesGenerales] = useState("");
+  const [cargandoBusqueda, setCargandoBusqueda] = useState(false);
+  const [cargandoPDF, setCargandoPDF] = useState(false);
+  const [guardandoRegistro, setGuardandoRegistro] = useState(false);
 
-  const buscarParticipante = () => {
+  const buscarUsuario = async () => {
     if (!busqueda.trim()) {
-      Alert.alert("Error", "Por favor ingrese una identificación válida");
+      Alert.alert("Error", "Por favor ingrese un número de identificación válido");
       return;
     }
 
-    const encontrado = PARTICIPANTES.find((p) => p.identificacion === busqueda.trim());
-    
-    if (encontrado) {
-      setParticipante(encontrado);
-      const estados: Record<string, Estado> = {};
-      encontrado.elementos.forEach((e) => {
-        estados[e.nombre] = e.estado;
+    setCargandoBusqueda(true);
+    try {
+      console.log('Buscando usuario con identificación:', busqueda.trim());
+
+      // Buscar usuario por identificación
+      const usuariosRef = collection(db, "users");
+      const q = query(usuariosRef, where("identificacion", "==", busqueda.trim()));
+      const querySnapshot = await getDocs(q);
+
+      if (querySnapshot.empty) {
+        Alert.alert("No encontrado", "No se encontró ningún usuario con esa identificación");
+        setUsuario(null);
+        setEppsRequeridos([]);
+        return;
+      }
+
+      // Obtener los datos del usuario
+      const userDoc = querySnapshot.docs[0];
+      const userData = { id: userDoc.id, ...userDoc.data() } as any;
+      console.log('Usuario encontrado:', userData);
+
+      // Obtener información del área
+      let areaData: Area | undefined;
+      if (userData.areaId) {
+        const areaDoc = await getDoc(doc(db, "areas", userData.areaId));
+        if (areaDoc.exists()) {
+          areaData = { id: areaDoc.id, ...areaDoc.data() } as Area;
+        }
+      }
+
+      // Obtener información del cargo
+      let cargoData: Cargo | undefined;
+      if (userData.cargoId) {
+        const cargoDoc = await getDoc(doc(db, "cargos", userData.cargoId));
+        if (cargoDoc.exists()) {
+          cargoData = { id: cargoDoc.id, ...cargoDoc.data() } as Cargo;
+        }
+      }
+
+      const usuarioCompleto: Usuario = {
+        uid: userData.uid,
+        displayName: userData.displayName,
+        email: userData.email,
+        phoneNumber: userData.phoneNumber || "",
+        ubicacion: userData.ubicacion || "",
+        areaId: userData.areaId,
+        cargoId: userData.cargoId,
+        identificacion: userData.identificacion || busqueda.trim(),
+        area: areaData,
+        cargo: cargoData,
+      };
+
+      setUsuario(usuarioCompleto);
+      console.log('Usuario completo configurado:', usuarioCompleto);
+
+      // Obtener EPPs requeridos para el cargo
+      if (cargoData && cargoData.eppObligatorios && cargoData.eppObligatorios.length > 0) {
+        await obtenerEppsRequeridos(cargoData.eppObligatorios);
+      } else {
+        setEppsRequeridos([]);
+        Alert.alert("Información", "Este cargo no tiene EPPs obligatorios definidos");
+      }
+
+    } catch (error) {
+      console.error('Error al buscar usuario:', error);
+      Alert.alert("Error", "Error al buscar el usuario. Intente nuevamente.");
+    } finally {
+      setCargandoBusqueda(false);
+    }
+  };
+
+  const obtenerEppsRequeridos = async (eppIds: string[]) => {
+    try {
+      console.log('Obteniendo EPPs:', eppIds);
+      
+      const eppPromises = eppIds.map(async (eppId: string) => {
+        try {
+          const eppDoc = await getDoc(doc(db, "epp", eppId));
+          if (eppDoc.exists()) {
+            return { id: eppDoc.id, ...eppDoc.data() } as Epp;
+          }
+          return null;
+        } catch (error) {
+          console.error(`Error obteniendo EPP ${eppId}:`, error);
+          return null;
+        }
       });
-      setEstadoElementos(estados);
+
+      const eppResults = await Promise.all(eppPromises);
+      const eppsValidos = eppResults.filter(Boolean) as Epp[];
+      
+      console.log('EPPs obtenidos:', eppsValidos);
+      setEppsRequeridos(eppsValidos);
+
+      // Inicializar estados por defecto
+      const estadosIniciales: Record<string, Estado> = {};
+      eppsValidos.forEach(epp => {
+        estadosIniciales[epp.id] = "Bien";
+      });
+      setEstadoElementos(estadosIniciales);
       setObservaciones({});
-    } else {
-      Alert.alert("No encontrado", "No se encontró ningún participante con esa identificación");
-      setParticipante(null);
+
+    } catch (error) {
+      console.error('Error al obtener EPPs requeridos:', error);
+      Alert.alert("Error", "Error al cargar los EPPs requeridos");
     }
   };
 
   const limpiarBusqueda = () => {
     setBusqueda("");
-    setParticipante(null);
+    setUsuario(null);
+    setEppsRequeridos([]);
     setEstadoElementos({});
     setObservaciones({});
+    setObservacionesGenerales("");
   };
 
-  const cambiarEstado = (nombreElemento: string, nuevoEstado: Estado) => {
-    setEstadoElementos({ ...estadoElementos, [nombreElemento]: nuevoEstado });
+  const cambiarEstado = (eppId: string, nuevoEstado: Estado) => {
+    setEstadoElementos({ ...estadoElementos, [eppId]: nuevoEstado });
+  };
+
+  const guardarRegistroControl = async () => {
+    if (!usuario || eppsRequeridos.length === 0) {
+      Alert.alert("Error", "No hay datos para guardar");
+      return;
+    }
+
+    // Validar que todos los elementos tengan estado asignado
+    const elementosSinEstado = eppsRequeridos.filter(epp => !estadoElementos[epp.id]);
+    if (elementosSinEstado.length > 0) {
+      Alert.alert(
+        "Verificación incompleta", 
+        `Falta definir el estado de: ${elementosSinEstado.map(e => e.nombre).join(', ')}`
+      );
+      return;
+    }
+
+    setGuardandoRegistro(true);
+    try {
+      const elementos: ElementoVerificacion[] = eppsRequeridos.map(epp => ({
+        eppId: epp.id,
+        nombre: epp.nombre,
+        estado: estadoElementos[epp.id],
+        observacion: observaciones[epp.id] || ""
+      }));
+
+      const registroControl: RegistroControl = {
+        usuarioId: usuario.uid,
+        nombreUsuario: usuario.displayName,
+        identificacion: usuario.identificacion,
+        area: usuario.area?.nombre || "Sin área",
+        cargo: usuario.cargo?.nombre || "Sin cargo",
+        elementos,
+        fechaVerificacion: Timestamp.now(),
+        observacionesGenerales: observacionesGenerales.trim() || ""
+      };
+
+      const docRef = await addDoc(collection(db, "registrosControl"), registroControl);
+      console.log('Registro guardado con ID:', docRef.id);
+
+      Alert.alert(
+        "Registro guardado",
+        "La verificación se ha guardado correctamente",
+        [
+          {
+            text: "Generar PDF",
+            onPress: () => generarPDF(docRef.id)
+          },
+          {
+            text: "Continuar",
+            style: "cancel"
+          }
+        ]
+      );
+
+    } catch (error) {
+      console.error('Error al guardar registro:', error);
+      Alert.alert("Error", "No se pudo guardar el registro. Intente nuevamente.");
+    } finally {
+      setGuardandoRegistro(false);
+    }
   };
 
   const getIconoEstado = (estado: Estado) => {
@@ -110,10 +290,10 @@ export default function VerificacionElementos() {
     }
   };
 
-  const generarPDF = async () => {
-    if (!participante) return;
+  const generarPDF = async (registroId?: string) => {
+    if (!usuario || eppsRequeridos.length === 0) return;
 
-    setCargando(true);
+    setCargandoPDF(true);
     
     try {
       const fecha = new Date().toLocaleDateString('es-ES', {
@@ -212,6 +392,13 @@ export default function VerificacionElementos() {
                 border-radius: 4px;
                 font-weight: bold;
               }
+              .observaciones-generales {
+                background-color: #e3f2fd;
+                padding: 15px;
+                border-radius: 8px;
+                margin: 20px 0;
+                border-left: 4px solid #2196F3;
+              }
               .firmas-section {
                 margin-top: 50px;
                 page-break-inside: avoid;
@@ -266,16 +453,19 @@ export default function VerificacionElementos() {
             <div class="header">
               <h1 class="title">VERIFICACIÓN DE ELEMENTOS DE SEGURIDAD</h1>
               <p class="subtitle">Inspección de Equipos de Protección Personal</p>
+              ${registroId ? `<p class="subtitle">Registro ID: ${registroId}</p>` : ''}
             </div>
 
             <div class="info-section">
               <div class="info-grid">
-                <p class="info-item"><span class="info-label">Nombre:</span> ${participante.nombre}</p>
-                <p class="info-item"><span class="info-label">Identificación:</span> ${participante.identificacion}</p>
-                <p class="info-item"><span class="info-label">Área:</span> ${participante.area}</p>
-                <p class="info-item"><span class="info-label">Cargo:</span> ${participante.cargo}</p>
+                <p class="info-item"><span class="info-label">Nombre:</span> ${usuario.displayName}</p>
+                <p class="info-item"><span class="info-label">Identificación:</span> ${usuario.identificacion}</p>
+                <p class="info-item"><span class="info-label">Área:</span> ${usuario.area?.nombre || 'No asignada'}</p>
+                <p class="info-item"><span class="info-label">Cargo:</span> ${usuario.cargo?.nombre || 'No asignado'}</p>
               </div>
               <p class="info-item" style="margin-top: 15px;"><span class="info-label">Fecha de inspección:</span> ${fecha}</p>
+              <p class="info-item"><span class="info-label">Email:</span> ${usuario.email}</p>
+              <p class="info-item"><span class="info-label">Teléfono:</span> ${usuario.phoneNumber || 'No registrado'}</p>
             </div>
 
             <table>
@@ -287,18 +477,25 @@ export default function VerificacionElementos() {
                 </tr>
               </thead>
               <tbody>
-                ${participante.elementos
+                ${eppsRequeridos
                   .map(
-                    (e) => `
+                    (epp) => `
                   <tr>
-                    <td><strong>${e.nombre}</strong></td>
-                    <td><span class="estado-${estadoElementos[e.nombre]?.toLowerCase()}">${estadoElementos[e.nombre]}</span></td>
-                    <td>${observaciones[e.nombre] || "Sin observaciones"}</td>
+                    <td><strong>${epp.nombre}</strong><br><small style="color: #666;">${epp.descripcion}</small></td>
+                    <td><span class="estado-${estadoElementos[epp.id]?.toLowerCase()}">${estadoElementos[epp.id]}</span></td>
+                    <td>${observaciones[epp.id] || "Sin observaciones"}</td>
                   </tr>`
                   )
                   .join("")}
               </tbody>
             </table>
+
+            ${observacionesGenerales ? `
+            <div class="observaciones-generales">
+              <h3 style="margin: 0 0 10px 0; color: #1565C0;">Observaciones Generales:</h3>
+              <p style="margin: 0;">${observacionesGenerales}</p>
+            </div>
+            ` : ''}
 
             <div class="firmas-section">
               <h2 class="firmas-title">FIRMAS Y AUTORIZACIONES</h2>
@@ -307,8 +504,8 @@ export default function VerificacionElementos() {
                 <div class="firma-box">
                   <div class="firma-linea"></div>
                   <p class="firma-label">TRABAJADOR</p>
-                  <p class="firma-info">Nombre: ${participante.nombre}</p>
-                  <p class="firma-info">Cédula: ${participante.identificacion}</p>
+                  <p class="firma-info">Nombre: ${usuario.displayName}</p>
+                  <p class="firma-info">Identificación: ${usuario.identificacion}</p>
                   <p class="firma-info">Fecha: _______________</p>
                 </div>
                 
@@ -316,7 +513,7 @@ export default function VerificacionElementos() {
                   <div class="firma-linea"></div>
                   <p class="firma-label">SUPERVISOR DE SEGURIDAD</p>
                   <p class="firma-info">Nombre: ___________________________</p>
-                  <p class="firma-info">Cédula: ___________________________</p>
+                  <p class="firma-info">Identificación: ___________________________</p>
                   <p class="firma-info">Fecha: _______________</p>
                 </div>
               </div>
@@ -328,7 +525,7 @@ export default function VerificacionElementos() {
 
             <div class="footer">
               <p>Documento generado automáticamente - Sistema de Verificación de EPP</p>
-              <p>Página 1 de 1</p>
+              <p>Generado el ${fecha}</p>
             </div>
           </body>
         </html>
@@ -348,7 +545,7 @@ export default function VerificacionElementos() {
       
       await Sharing.shareAsync(uri, {
         mimeType: 'application/pdf',
-        dialogTitle: 'Compartir Verificación de Elementos'
+        dialogTitle: `Verificación EPP - ${usuario.displayName}`
       });
       
       Alert.alert("Éxito", "PDF generado y compartido correctamente");
@@ -356,16 +553,16 @@ export default function VerificacionElementos() {
       Alert.alert("Error", "No se pudo generar el PDF");
       console.error(error);
     } finally {
-      setCargando(false);
+      setCargandoPDF(false);
     }
   };
 
   const contarElementosPorEstado = () => {
-    if (!participante) return { bien: 0, medio: 0, malo: 0 };
+    if (eppsRequeridos.length === 0) return { bien: 0, medio: 0, malo: 0 };
     
     const conteo = { bien: 0, medio: 0, malo: 0 };
-    participante.elementos.forEach((e) => {
-      const estado = estadoElementos[e.nombre]?.toLowerCase() as keyof typeof conteo;
+    eppsRequeridos.forEach((epp) => {
+      const estado = estadoElementos[epp.id]?.toLowerCase() as keyof typeof conteo;
       if (estado) conteo[estado]++;
     });
     return conteo;
@@ -392,9 +589,18 @@ export default function VerificacionElementos() {
                 value={busqueda}
                 onChangeText={setBusqueda}
                 keyboardType="numeric"
+                editable={!cargandoBusqueda}
               />
-              <TouchableOpacity style={styles.searchButton} onPress={buscarParticipante}>
-                <Ionicons name="search" size={20} color="white" />
+              <TouchableOpacity 
+                style={[styles.searchButton, cargandoBusqueda && styles.searchButtonDisabled]} 
+                onPress={buscarUsuario}
+                disabled={cargandoBusqueda}
+              >
+                {cargandoBusqueda ? (
+                  <ActivityIndicator color="white" size="small" />
+                ) : (
+                  <Ionicons name="search" size={20} color="white" />
+                )}
               </TouchableOpacity>
               {busqueda.length > 0 && (
                 <TouchableOpacity style={styles.clearButton} onPress={limpiarBusqueda}>
@@ -404,15 +610,18 @@ export default function VerificacionElementos() {
             </View>
           </View>
 
-          {participante && (
+          {usuario && (
             <>
               <View style={styles.participanteCard}>
                 <View style={styles.participanteHeader}>
                   <Ionicons name="person-circle" size={40} color="#2196F3" />
                   <View style={styles.participanteInfo}>
-                    <Text style={styles.participanteNombre}>{participante.nombre}</Text>
-                    <Text style={styles.participanteDetalle}>{participante.cargo} • {participante.area}</Text>
-                    <Text style={styles.participanteId}>ID: {participante.identificacion}</Text>
+                    <Text style={styles.participanteNombre}>{usuario.displayName}</Text>
+                    <Text style={styles.participanteDetalle}>
+                      {usuario.cargo?.nombre || 'Sin cargo'} • {usuario.area?.nombre || 'Sin área'}
+                    </Text>
+                    <Text style={styles.participanteId}>ID: {usuario.identificacion}</Text>
+                    <Text style={styles.participanteEmail}>{usuario.email}</Text>
                   </View>
                 </View>
 
@@ -437,66 +646,117 @@ export default function VerificacionElementos() {
                 )}
               </View>
 
-              <View style={styles.elementosSection}>
-                <Text style={styles.sectionTitle}>Elementos de Seguridad</Text>
-                
-                {participante.elementos.map((elemento, index) => (
-                  <View key={index} style={styles.elementoCard}>
-                    <View style={styles.elementoHeader}>
-                      <Ionicons 
-                        name={getIconoEstado(estadoElementos[elemento.nombre])} 
-                        size={24} 
-                        color={getColorEstado(estadoElementos[elemento.nombre])} 
-                      />
-                      <Text style={styles.elementoNombre}>{elemento.nombre}</Text>
-                    </View>
+              {eppsRequeridos.length > 0 ? (
+                <View style={styles.elementosSection}>
+                  <Text style={styles.sectionTitle}>
+                    Elementos de Seguridad ({eppsRequeridos.length})
+                  </Text>
+                  
+                  {eppsRequeridos.map((epp) => (
+                    <View key={epp.id} style={styles.elementoCard}>
+                      <View style={styles.elementoHeader}>
+                        <Ionicons 
+                          name={getIconoEstado(estadoElementos[epp.id])} 
+                          size={24} 
+                          color={getColorEstado(estadoElementos[epp.id])} 
+                        />
+                        <View style={styles.elementoInfo}>
+                          <Text style={styles.elementoNombre}>{epp.nombre}</Text>
+                          <Text style={styles.elementoDescripcion}>{epp.descripcion}</Text>
+                        </View>
+                      </View>
 
-                    <View style={styles.estadoContainer}>
-                      {(["Bien", "Medio", "Malo"] as Estado[]).map((estado) => (
-                        <TouchableOpacity
-                          key={estado}
-                          style={[
-                            styles.estadoButton,
-                            estadoElementos[elemento.nombre] === estado && getEstadoButtonStyle(estado),
-                          ]}
-                          onPress={() => cambiarEstado(elemento.nombre, estado)}
-                        >
-                          <Text
+                      <View style={styles.estadoContainer}>
+                        {(["Bien", "Medio", "Malo"] as Estado[]).map((estado) => (
+                          <TouchableOpacity
+                            key={estado}
                             style={[
-                              styles.estadoText,
-                              estadoElementos[elemento.nombre] === estado && styles.estadoTextSelected,
+                              styles.estadoButton,
+                              estadoElementos[epp.id] === estado && getEstadoButtonStyle(estado),
                             ]}
+                            onPress={() => cambiarEstado(epp.id, estado)}
                           >
-                            {estado}
-                          </Text>
-                        </TouchableOpacity>
-                      ))}
-                    </View>
+                            <Text
+                              style={[
+                                styles.estadoText,
+                                estadoElementos[epp.id] === estado && styles.estadoTextSelected,
+                              ]}
+                            >
+                              {estado}
+                            </Text>
+                          </TouchableOpacity>
+                        ))}
+                      </View>
 
+                      <TextInput
+                        style={styles.observacionInput}
+                        placeholder="Agregar observación (opcional)"
+                        value={observaciones[epp.id] || ""}
+                        onChangeText={(text) =>
+                          setObservaciones({ ...observaciones, [epp.id]: text })
+                        }
+                        multiline
+                        numberOfLines={2}
+                      />
+                    </View>
+                  ))}
+
+                  <View style={styles.observacionesGeneralesContainer}>
+                    <Text style={styles.observacionesGeneralesLabel}>
+                      Observaciones Generales
+                    </Text>
                     <TextInput
-                      style={styles.observacionInput}
-                      placeholder="Agregar observación (opcional)"
-                      value={observaciones[elemento.nombre] || ""}
-                      onChangeText={(text) =>
-                        setObservaciones({ ...observaciones, [elemento.nombre]: text })
-                      }
+                      style={styles.observacionesGeneralesInput}
+                      placeholder="Comentarios adicionales sobre la verificación..."
+                      value={observacionesGenerales}
+                      onChangeText={setObservacionesGenerales}
                       multiline
-                      numberOfLines={2}
+                      numberOfLines={3}
+                      textAlignVertical="top"
                     />
                   </View>
-                ))}
-              </View>
 
-              <TouchableOpacity 
-                style={[styles.pdfButton, cargando && styles.pdfButtonDisabled]} 
-                onPress={generarPDF}
-                disabled={cargando}
-              >
-                <Ionicons name="document-text" size={24} color="white" />
-                <Text style={styles.pdfButtonText}>
-                  {cargando ? "Generando PDF..." : "Generar Reporte PDF"}
-                </Text>
-              </TouchableOpacity>
+                  <View style={styles.actionButtons}>
+                    <TouchableOpacity 
+                      style={[styles.saveButton, guardandoRegistro && styles.buttonDisabled]} 
+                      onPress={guardarRegistroControl}
+                      disabled={guardandoRegistro}
+                    >
+                      {guardandoRegistro ? (
+                        <ActivityIndicator color="white" size="small" />
+                      ) : (
+                        <Ionicons name="save" size={20} color="white" />
+                      )}
+                      <Text style={styles.saveButtonText}>
+                        {guardandoRegistro ? "Guardando..." : "Guardar Verificación"}
+                      </Text>
+                    </TouchableOpacity>
+
+                    <TouchableOpacity 
+                      style={[styles.pdfButton, cargandoPDF && styles.buttonDisabled]} 
+                      onPress={() => generarPDF()}
+                      disabled={cargandoPDF}
+                    >
+                      {cargandoPDF ? (
+                        <ActivityIndicator color="white" size="small" />
+                      ) : (
+                        <Ionicons name="document-text" size={20} color="white" />
+                      )}
+                      <Text style={styles.pdfButtonText}>
+                        {cargandoPDF ? "Generando..." : "Generar PDF"}
+                      </Text>
+                    </TouchableOpacity>
+                  </View>
+                </View>
+              ) : (
+                <View style={styles.noEppsContainer}>
+                  <Ionicons name="information-circle" size={48} color="#666" />
+                  <Text style={styles.noEppsTitle}>Sin EPPs Definidos</Text>
+                  <Text style={styles.noEppsText}>
+                    Este usuario no tiene elementos de protección personal asignados en su cargo.
+                  </Text>
+                </View>
+              )}
             </>
           )}
         </ScrollView>
@@ -606,6 +866,9 @@ const styles = StyleSheet.create({
     shadowRadius: 3.84,
     elevation: 5,
   },
+  searchButtonDisabled: {
+    backgroundColor: "#9E9E9E",
+  },
   clearButton: {
     position: "absolute",
     right: 60,
@@ -649,6 +912,11 @@ const styles = StyleSheet.create({
   participanteId: {
     fontSize: 12,
     color: "#999",
+    marginTop: 2,
+  },
+  participanteEmail: {
+    fontSize: 12,
+    color: "#2196F3",
     marginTop: 2,
   },
   resumenContainer: {
@@ -708,14 +976,23 @@ const styles = StyleSheet.create({
   },
   elementoHeader: {
     flexDirection: "row",
-    alignItems: "center",
+    alignItems: "flex-start",
     marginBottom: 12,
+  },
+  elementoInfo: {
+    marginLeft: 12,
+    flex: 1,
   },
   elementoNombre: {
     fontSize: 16,
     fontWeight: "bold",
     color: "#333",
-    marginLeft: 12,
+  },
+  elementoDescripcion: {
+    fontSize: 13,
+    color: "#666",
+    marginTop: 2,
+    lineHeight: 18,
   },
   estadoContainer: {
     flexDirection: "row",
@@ -749,7 +1026,37 @@ const styles = StyleSheet.create({
     borderColor: "#E0E0E0",
     textAlignVertical: "top",
   },
-  pdfButton: {
+  observacionesGeneralesContainer: {
+    backgroundColor: "white",
+    borderRadius: 12,
+    padding: 16,
+    marginBottom: 20,
+    shadowColor: "#000",
+    shadowOffset: { width: 0, height: 1 },
+    shadowOpacity: 0.1,
+    shadowRadius: 4,
+    elevation: 2,
+  },
+  observacionesGeneralesLabel: {
+    fontSize: 16,
+    fontWeight: "bold",
+    color: "#333",
+    marginBottom: 8,
+  },
+  observacionesGeneralesInput: {
+    backgroundColor: "#F8F9FA",
+    borderRadius: 8,
+    padding: 12,
+    fontSize: 14,
+    borderWidth: 1,
+    borderColor: "#E0E0E0",
+    minHeight: 80,
+    textAlignVertical: "top",
+  },
+  actionButtons: {
+    gap: 12,
+  },
+  saveButton: {
     backgroundColor: "#4CAF50",
     borderRadius: 12,
     paddingVertical: 16,
@@ -757,20 +1064,66 @@ const styles = StyleSheet.create({
     flexDirection: "row",
     alignItems: "center",
     justifyContent: "center",
-    marginBottom: 20,
     shadowColor: "#000",
     shadowOffset: { width: 0, height: 2 },
     shadowOpacity: 0.25,
     shadowRadius: 3.84,
     elevation: 5,
   },
-  pdfButtonDisabled: {
-    backgroundColor: "#9E9E9E",
+  saveButtonText: {
+    color: "white",
+    fontSize: 16,
+    fontWeight: "bold",
+    marginLeft: 8,
+  },
+  pdfButton: {
+    backgroundColor: "#FF9800",
+    borderRadius: 12,
+    paddingVertical: 16,
+    paddingHorizontal: 24,
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "center",
+    shadowColor: "#000",
+    shadowOffset: { width: 0, height: 2 },
+    shadowOpacity: 0.25,
+    shadowRadius: 3.84,
+    elevation: 5,
   },
   pdfButtonText: {
     color: "white",
     fontSize: 16,
     fontWeight: "bold",
     marginLeft: 8,
+  },
+  buttonDisabled: {
+    backgroundColor: "#9E9E9E",
+    shadowOpacity: 0,
+    elevation: 0,
+  },
+  noEppsContainer: {
+    backgroundColor: "white",
+    borderRadius: 16,
+    padding: 40,
+    alignItems: "center",
+    marginBottom: 20,
+    shadowColor: "#000",
+    shadowOffset: { width: 0, height: 2 },
+    shadowOpacity: 0.1,
+    shadowRadius: 8,
+    elevation: 4,
+  },
+  noEppsTitle: {
+    fontSize: 18,
+    fontWeight: "bold",
+    color: "#333",
+    marginTop: 16,
+    marginBottom: 8,
+  },
+  noEppsText: {
+    fontSize: 14,
+    color: "#666",
+    textAlign: "center",
+    lineHeight: 20,
   },
 });
